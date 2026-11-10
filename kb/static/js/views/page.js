@@ -36,8 +36,8 @@ export async function renderPage(id) {
 
   // Legacy PDF and comments routes are unavailable with schema v4.
   
-  if (state.user) {
-    actions.append(el('button', { class: 'btn secondary', onclick: () => showHistory(id) }, '🕘 История'));
+  if (roles.some(role => ['admin', 'moderator', 'manager', 'eol', 'EOL', 'god'].includes(role))) {
+    actions.append(el('button', { class: 'btn secondary', onclick: () => showHistory(id, page.can_edit === true) }, '🕘 История'));
   }
 
   // КНОПКА УДАЛЕНИЯ
@@ -85,7 +85,7 @@ async function exportPdf(id) {
   setTimeout(() => URL.revokeObjectURL(url), 3000);
 }
 
-async function showHistory(id) {
+async function showHistory(id, canEdit) {
   const rows = await api('GET', `/api/pages/${id}/history`);
   const modal = el('div', { class: 'modal-backdrop' });
   const box = el('div', { class: 'modal' },
@@ -96,7 +96,7 @@ async function showHistory(id) {
       el('tbody', {}, ...rows.map(r => el('tr', {},
         el('td', {}, r.version),
         el('td', {}, new Date(r.created_at).toLocaleString()),
-        el('td', {}, el('button', {
+        el('td', {}, canEdit ? el('button', {
           class: 'btn secondary',
           onclick: async () => {
             await api('POST', `/api/pages/${id}/restore/${r.id}`, {});
@@ -105,7 +105,7 @@ async function showHistory(id) {
             state.cache.tree = null;
             render();
           }
-        }, 'Восстановить'))
+        }, 'Восстановить') : null)
       )))
     )
   );

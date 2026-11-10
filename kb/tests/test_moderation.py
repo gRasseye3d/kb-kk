@@ -1,3 +1,4 @@
+import io
 import json
 import sqlite3
 import unittest
@@ -5,7 +6,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app import access
+from app import access, router, wsgi
 from app.handlers import moderation
 
 
@@ -82,6 +83,20 @@ class ModerationTests(unittest.TestCase):
 
     def test_admin_can_approve_own_article(self):
         self.assertEqual(moderation.decide(self.req, RID).status, '200 OK')
+        self.assertEqual(self.writes.call_args.args[1], ('published', PID))
+        self.audit.assert_called_once()
+
+    def test_normal_json_decision_through_wsgi_strict_parser(self):
+        raw = json.dumps(dict(self.body, comment='Обычный JSON',
+                              metadata=[{'key':1},{'key':2}])).encode()
+        statuses = []
+        with patch.object(router, 'current_user', return_value=self.user):
+            body = b''.join(wsgi.application({
+                'PATH_INFO': f'/api/moderation/decide/{RID}', 'REQUEST_METHOD': 'POST',
+                'CONTENT_TYPE': 'application/json', 'CONTENT_LENGTH': str(len(raw)),
+                'wsgi.input': io.BytesIO(raw)}, lambda status, _: statuses.append(status)))
+        self.assertEqual(statuses, ['200 OK'])
+        self.assertEqual(json.loads(body), {'ok': True})
         self.assertEqual(self.writes.call_args.args[1], ('published', PID))
         self.audit.assert_called_once()
 

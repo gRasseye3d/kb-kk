@@ -69,10 +69,12 @@ def me(req):
 def list_spaces(req):
     if not req.user:
         return json_response([])
-    return json_response(db.query('''SELECT DISTINCT s.id,s.name,s.space_key FROM spaces s
+    spaces = db.query('''SELECT DISTINCT s.id,s.name,s.space_key FROM spaces s
         LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=%s
         WHERE s.visibility='internal' OR s.owner_id=%s OR sm.user_id IS NOT NULL OR %s
-        ORDER BY s.name''', (req.user['user_id'], req.user['user_id'], 'admin' in req.user['roles'])))
+        ORDER BY s.name''', (req.user['user_id'], req.user['user_id'], 'admin' in req.user['roles']))
+    return json_response([dict(s, can_create=access.space(req.user, s['id'], write=True))
+                          for s in spaces])
 
 
 def create_space(req):

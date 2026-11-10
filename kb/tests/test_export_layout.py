@@ -18,7 +18,7 @@ class ExportLayoutTests(unittest.TestCase):
         self.assertTrue((ROOT / 'docs/schema_conflunce_v4.sql').is_file())
         self.assertEqual(sorted(p.name for p in (ROOT / 'kb/sql').glob('*.sql')), [
             '03_sessions_v4.sql', '04_testing.sql', '05_testing_review.sql',
-            '06_login_rate_limits.sql'])
+            '06_login_rate_limits.sql', '07_question_imports.sql'])
 
     def test_tls_and_local_bind(self):
         compose = (POC / 'compose.yaml').read_text()

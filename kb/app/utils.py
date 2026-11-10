@@ -24,7 +24,7 @@ def _json_default(value):
 
 def json_response(obj, status="200 OK", headers=None):
     return Response(
-        json.dumps(obj, ensure_ascii=False, default=_json_default),
+        json.dumps(obj, ensure_ascii=False, allow_nan=False, default=_json_default),
         status,
         "application/json; charset=utf-8",
         headers=headers,

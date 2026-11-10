@@ -46,6 +46,7 @@ def get_page(req, pid):
     rev = db.query('SELECT content FROM page_revisions WHERE page_id=%s AND version=%s',
                    (pid, p['current_version']), one=True)
     result = _public(p)
+    result['can_edit'] = access.page(req.user, p, write=True)
     result['content'] = safe_content.clean((rev or {}).get('content', {}).get('html', ''))
     result['labels'] = [r['name'] for r in db.query('''SELECT l.name FROM labels l JOIN page_labels pl ON l.id=pl.label_id
         WHERE pl.page_id=%s''', (pid,))]

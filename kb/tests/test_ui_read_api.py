@@ -93,21 +93,24 @@ class UIReadApiTests(unittest.TestCase):
                 return {'ok': 1} if appointed else None
             if 'FROM tests t' in sql:
                 self.assertIn('t.department_id=%s', sql)
-                self.assertIn("t.status='published'", sql)
-                self.assertIn("t.status IN ('draft','archived')", sql)
+                self.assertIn("t.status<>'archived'", sql)
+                self.assertIn('EXISTS (SELECT 1 FROM test_versions', sql)
                 self.assertIn('max(v.version)', sql)
                 self.assertNotIn('frozen_structure', sql)
                 self.assertNotIn('SELECT *', sql)
                 did, all_statuses = params
                 self.assertEqual(did, D)
-                return [{'id': T, 'title': 'Тест', 'status': status,
-                         'version': None if status == 'draft' else 1}
-                        for status in ('draft', 'published', 'archived')
-                        if all_statuses or status == 'published']
+                return [{'id': T, 'title': 'Тест', 'status': status, 'version': version}
+                        for status,version in (('draft',None),('published',1),('draft',1),('archived',1))
+                        if all_statuses or (version and status != 'archived')]
             if 'FROM test_block_competencies bc' in sql:
                 self.assertEqual(params, (T,))
-                self.assertIn('SELECT DISTINCT c.id,c.name', sql)
-                return [{'id': C, 'name': 'Навык'}]
+                return [{'block_id': D, 'title': 'Блок', 'link_id': OTHER, 'competency_id': C, 'competency_name': 'Навык'}]
+            if 'FROM test_questions' in sql: return []
+            if 'SELECT frozen_structure' in sql:
+                return {'frozen_structure': {'format_version': 2, 'blocks': [
+                    {'block_id': D, 'title': 'Блок', 'position': 1, 'competencies': [
+                        {'competency_id': C, 'competency_name': 'Навык', 'questions': []}]}]}}
             raise AssertionError(sql)
         with patch.object(t.db, 'transaction', transaction), patch.object(t.db, 'query', side_effect=query), \
                 patch.object(t.db, 'execute') as execute:
@@ -115,21 +118,25 @@ class UIReadApiTests(unittest.TestCase):
             execute.assert_not_called()
         rows = json.loads(response.body)
         for row in rows:
-            self.assertEqual(set(row), {'id', 'title', 'status', 'version', 'competencies'})
+            fields = {'id', 'title', 'status', 'version', 'competencies', 'latest_published_version',
+                      'has_draft', 'assignable', 'next_version'}
+            if appointed: fields.add('expected_token')
+            self.assertEqual(set(row), fields)
             self.assertEqual(row['competencies'], [{'id': C, 'name': 'Навык'}])
+            self.assertEqual(row['assignable'], row['version'] is not None and row['status'] != 'archived')
         return rows
 
     def test_tests_appointed_responsible_sees_all_statuses(self):
         rows = self.list_tests(('kk_responsible',), appointed=True)
-        self.assertEqual([r['status'] for r in rows], ['draft', 'published', 'archived'])
+        self.assertEqual([r['status'] for r in rows], ['draft', 'published', 'draft', 'archived'])
         self.assertIsNone(rows[0]['version'])
 
-    def test_tests_assigned_manager_sees_published_only(self):
-        self.assertEqual([r['status'] for r in self.list_tests(('manager',), manager=True)], ['published'])
+    def test_tests_assigned_manager_sees_publications_even_while_draft(self):
+        self.assertEqual([r['status'] for r in self.list_tests(('manager',), manager=True)], ['published', 'draft'])
 
     def test_tests_combined_roles_use_union_of_actual_appointments(self):
         roles = ('employee', 'manager', 'kk_responsible')
-        for appointed, manager, expected in ((True, True, 3), (True, False, 3), (False, True, 1)):
+        for appointed, manager, expected in ((True, True, 4), (True, False, 4), (False, True, 2)):
             with self.subTest(appointed=appointed, manager=manager):
                 self.assertEqual(len(self.list_tests(roles, appointed=appointed, manager=manager)), expected)
 
@@ -220,7 +227,7 @@ class UIReadApiTests(unittest.TestCase):
                 patch.object(t.db, 'query', return_value=[row]) as query:
             self.assertEqual(json.loads(t.bank(Request(('kk_responsible',))).body), [row])
         sql, params = query.call_args.args
-        self.assertEqual(params, (D, D))
+        self.assertEqual(params, (D, D, None, None, None, None, 100, 0))
         self.assertIn('c.name AS competency_name', sql)
         self.assertIn('p.department_id=%s AND p.is_active AND q.bank_department_id=%s', sql)
         self.assertNotIn('answer_options', sql)

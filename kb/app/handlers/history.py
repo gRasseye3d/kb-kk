@@ -10,6 +10,7 @@ def register(r):
 
 
 def list_hist(req, pid):
+    require_history_role(req.user)
     p = _page(pid)
     if not access.page(req.user, p):
         return json_response({'error': 'not found'}, '404 Not Found')
@@ -18,6 +19,7 @@ def list_hist(req, pid):
 
 def restore(req, pid, vid):
     access.csrf(req)
+    require_history_role(req.user)
     if not valid(vid):
         return json_response({'error': 'not found'}, '404 Not Found')
     with db.transaction() as conn:
@@ -34,3 +36,8 @@ def restore(req, pid, vid):
                    (pid, number, v['title'], json.dumps({'html': safe_content.clean(v['content'].get('html', ''))}), req.user['user_id']), conn)
         audit.log(req.user['user_id'], 'page.restore', 'page', pid, {'from': str(vid)}, conn)
     return json_response({'ok': True})
+
+
+def require_history_role(user):
+    if not user or not set(user['roles']) & {'admin', 'moderator', 'manager', 'eol', 'EOL', 'god'}:
+        raise PermissionError('Page history role required')

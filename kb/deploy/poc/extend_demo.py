@@ -288,15 +288,22 @@ def seed(journal, credentials, admin, kk, manager):
     step('profile:approve', manager, 'POST', f'/api/competencies/profiles/{pid}/review', {
         'decision': 'approve', 'expected_active_id': p['old_profile']['id'],
         'expected_active_version': p['old_profile']['version']})
+    question_ids = {code: [] for code in QUESTIONS}
     for code, items in QUESTIONS.items():
         for index, item in enumerate(items):
             key = f'question:{code}:{index}'
             qid = step(key, kk, 'POST', '/api/testing/questions', question_payload(comps[code], item))['id']
             step(key + ':review', kk, 'POST', f'/api/testing/questions/{qid}/review', {'decision': 'approve'})
+            question_ids[code].append(qid)
     for code, (title, keys) in TESTS.items():
         tid = step('test:' + code, kk, 'POST', '/api/testing/tests', {
-            'title': code + ' — ' + title, 'competency_ids': [comps[key] for key in keys]})['id']
-        step('test:' + code + ':publish', kk, 'POST', f'/api/testing/tests/{tid}/publish', {})
+            'title': code + ' — ' + title, 'blocks': [{'title': 'Основной блок', 'competencies': [
+                {'competency_id': comps[key], 'question_ids': question_ids[key]} for key in keys]}]})['id']
+        # Persist the original precondition, including the read: a resume must never
+        # fetch a fresh token and accidentally publish somebody else's later edits.
+        draft = step('test:' + code + ':draft', kk, 'GET', f'/api/testing/tests/{tid}/draft', None)
+        step('test:' + code + ':publish', kk, 'POST', f'/api/testing/tests/{tid}/publish',
+             {'expected_token': draft['expected_token']})
         tests[code] = tid
     for login, uid in users.items():
         assignments[login] = {}

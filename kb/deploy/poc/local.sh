@@ -30,7 +30,8 @@ PY
         # Only a disposable fresh database. Stop on any SQL error.
         compose up -d --wait db
         for sql in docs/schema_conflunce_v4.sql kb/sql/03_sessions_v4.sql \
-            kb/sql/04_testing.sql kb/sql/05_testing_review.sql kb/sql/06_login_rate_limits.sql; do
+            kb/sql/04_testing.sql kb/sql/05_testing_review.sql kb/sql/06_login_rate_limits.sql \
+            kb/sql/07_question_imports.sql; do
             compose exec -T db psql -X -U kb_poc -d kb_poc -v ON_ERROR_STOP=1 < "$sql"
         done
         ;;

@@ -39,7 +39,9 @@ def application(environ, start_response):
             resp = app_router.dispatch(req)
     except ConflictError as e:
         payload = {'error': str(e)}
-        # Only this public conflict contract may expose details, never snapshots/keys.
+        # Only public conflict contracts may expose codes/details, never snapshots/keys.
+        if e.code == 'due_missing':
+            payload['code'] = e.code
         if e.code == 'assessment_unavailable':
             payload['code'] = e.code
             payload['details'] = {'competencies': [

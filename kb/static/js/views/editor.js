@@ -6,6 +6,11 @@ export async function renderEditor(existing) {
   
   const spaces = await api('GET', '/api/admin/spaces');
   const tree = await api('GET', '/api/tree');
+  const availableSpaces = spaces.filter(s => existing ? s.id === existing.space_id : s.can_create === true);
+  const canSave = existing ? existing.can_edit === true && availableSpaces.length > 0 : availableSpaces.length > 0;
+  const accessMessage = existing
+    ? 'Нет прав на редактирование этой статьи. Обратитесь к администратору пространства.'
+    : 'Нет пространств, в которых вы можете создавать статьи. Для сохранения и отправки на модерацию попросите администратора выдать права редактора нужного пространства.';
 
   const labelsField = renderLabelsField(existing?.labels || []);
   const editor = createEditor(existing?.content || '', existing?.id || null);
@@ -16,21 +21,30 @@ export async function renderEditor(existing) {
 
   // --- НАСТРОЙКИ ---
   const spacePathInput = el('select', { style: 'margin-bottom: 10px;' },
-    ...spaces.map(s => el('option', { value: s.id }, s.name)));
-  if (existing) spacePathInput.value = existing.space_id;
+    ...availableSpaces.map(s => el('option', { value: s.id }, s.name)));
+  spacePathInput.value = existing?.space_id || availableSpaces[0]?.id || '';
+  // The update endpoint deliberately does not support moving articles.
+  spacePathInput.disabled = Boolean(existing) || !canSave;
 
-  const parentSelect = el('select', {
-    style: 'margin-bottom: 10px;'
-  },
-    el('option', { value: '' }, '— Корень пространства —'),
-    ...tree.filter(p => p.space_id === spacePathInput.value && (!existing || p.id !== existing.id)).map(p => el('option', { value: p.id }, p.title))
-  );
+  const parentSelect = el('select', { style: 'margin-bottom: 10px;' });
+  const resetParents = () => {
+    parentSelect.replaceChildren(
+      el('option', { value: '' }, '— Корень пространства —'),
+      ...tree.filter(p => p.space_id === spacePathInput.value && (!existing || p.id !== existing.id))
+        .map(p => el('option', { value: p.id }, p.title))
+    );
+    parentSelect.value = '';
+  };
+  resetParents();
+  spacePathInput.addEventListener('change', resetParents);
   if (existing && existing.parent_id) parentSelect.value = existing.parent_id;
 
   // --- ЛОГИКА СОХРАНЕНИЯ ---
   const save = async (isModeration = false) => {
-    const spaceId = spacePathInput.value;
+    if (!canSave) return alert(accessMessage);
+    const spaceId = existing?.space_id || spacePathInput.value;
     if (!spaceId) return alert('Выберите пространство');
+    if (!existing && !availableSpaces.some(s => s.id === spaceId)) return alert(accessMessage);
     
     const payload = {
       title: titleInput.value,
@@ -65,7 +79,10 @@ export async function renderEditor(existing) {
       navigate(`#/page/${pageId}`);
       
     } catch (e) {
-      alert('Ошибка сохранения: ' + e.message);
+      const message = ['Space access denied', 'Page access denied'].includes(e.message)
+        ? 'Нет прав на сохранение статьи в этом пространстве. Возможно, доступ изменился. Скопируйте введённый текст перед обновлением страницы и обратитесь к администратору пространства.'
+        : e.message;
+      alert('Ошибка сохранения: ' + message);
     }
   };
 
@@ -103,8 +120,8 @@ export async function renderEditor(existing) {
       ),
       el('button', { class: 'btn secondary', onclick: openSettings }, '⚙️ Настройки'),
       // КНОПКА НА МОДЕРАЦИЮ
-      el('button', { class: 'btn', style: 'background:#10b981;', onclick: () => save(true) }, '📤 На модерацию'),
-      el('button', { class: 'btn', onclick: () => save(false) }, 'Сохранить')
+      el('button', { class: 'btn', style: 'background:#10b981;', disabled: canSave ? null : '', onclick: () => save(true) }, '📤 На модерацию'),
+      el('button', { class: 'btn', disabled: canSave ? null : '', onclick: () => save(false) }, 'Сохранить')
     )
   );
 
@@ -143,6 +160,7 @@ export async function renderEditor(existing) {
   // --- СБОРКА ---
   return el('div', { style: 'display:flex; flex-direction:column; height:100%;' },
     topbar,
+    !canSave && el('p', { role: 'status', style: 'padding: 12px 24px;' }, accessMessage),
     el('div', { class: 'editor-layout' },
       editorMain,
       sidebar

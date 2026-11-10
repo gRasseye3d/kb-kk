@@ -4,6 +4,16 @@ import urllib.parse
 
 from .auth import current_user
 
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate JSON key')
+        result[key] = value
+    return result
+
+
 class Request:
     def __init__(self, environ):
         self.environ = environ
@@ -30,15 +40,16 @@ class Request:
             raw = self.environ["wsgi.input"].read(length) if length else b""
             ctype = self.environ.get("CONTENT_TYPE", "")
             if ctype.startswith("application/json") and raw:
-                self._body = json.loads(raw)
+                self._body = json.loads(raw, object_pairs_hook=unique_object)
             else:
                 self._body = raw
         return self._body
 
     def json(self):
-        if isinstance(self.body, (dict, list)):
-            return self.body
-        return json.loads(self.body or b"{}")
+        body = self.body
+        if not isinstance(body, bytes):
+            return body
+        return json.loads(body or b"{}", object_pairs_hook=unique_object)
 
     def q(self, name, default=None):
         v = self.query.get(name)

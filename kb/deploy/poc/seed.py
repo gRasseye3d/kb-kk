@@ -4,6 +4,7 @@ import json
 import ssl
 import sys
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 base = sys.argv[1]
 credentials = json.load(sys.stdin)
@@ -52,13 +53,19 @@ questions = [
     ('Можно ли публиковать пароли на странице?', 'Нет', 'Да'),
     ('Какие данные используются в демо?', 'Только вымышленные', 'Настоящие персональные данные'),
 ]
+question_ids = {cid: [] for cid in comps}
 for i, (body, correct, wrong) in enumerate(questions):
     qid = kk.call('POST', '/api/testing/questions', {'competency_id': comps[i//2], 'body': body, 'type': 'single',
         'options': [{'body': correct, 'correct': True}, {'body': wrong, 'correct': False}]})['id']
     kk.call('POST', f'/api/testing/questions/{qid}/review', {'decision': 'approve'})
-tid = kk.call('POST', '/api/testing/tests', {'title': 'Демонстрационный тест: 4 вопроса', 'competency_ids': comps})['id']
-kk.call('POST', f'/api/testing/tests/{tid}/publish', {})
-assignments = {login: manager.call('POST', '/api/testing/assignments', {'test_id': tid, 'user_id': users[login]})['id']
+    question_ids[comps[i//2]].append(qid)
+tid = kk.call('POST', '/api/testing/tests', {'title': 'Демонстрационный тест: 4 вопроса',
+    'blocks': [{'title': 'Основной блок', 'competencies': [
+        {'competency_id': cid, 'question_ids': question_ids[cid]} for cid in comps]}]})['id']
+draft = kk.call('GET', f'/api/testing/tests/{tid}/draft')
+kk.call('POST', f'/api/testing/tests/{tid}/publish', {'expected_token': draft['expected_token']})
+due_at = (datetime.now(timezone.utc) + timedelta(days=21)).isoformat()
+assignments = {login: manager.call('POST', '/api/testing/assignments', {'test_id': tid, 'user_id': users[login], 'due_at': due_at})['id']
                for login in ('demo_employee', 'smoke_employee')}
 sid = admin.call('GET', '/api/admin/spaces')[0]['id']
 page = admin.call('GET', '/api/tree')[0]['id']
