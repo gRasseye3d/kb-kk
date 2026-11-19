@@ -40,7 +40,7 @@ def application(environ, start_response):
     except ConflictError as e:
         payload = {'error': str(e)}
         # Only public conflict contracts may expose codes/details, never snapshots/keys.
-        if e.code == 'due_missing':
+        if e.code in ('due_missing', 'article_competency_required'):
             payload['code'] = e.code
         if e.code == 'assessment_unavailable':
             payload['code'] = e.code
@@ -71,4 +71,11 @@ def application(environ, start_response):
     if environ.get('PATH_INFO', '/').startswith('/api/'):
         resp.headers.extend([('Cache-Control', 'no-store'), ('X-Content-Type-Options', 'nosniff')])
     start_response(resp.status, resp.headers)
-    return [resp.body]
+
+    # WSGI requires an iterable yielding byte strings.
+    # Ordinary responses contain bytes; streaming responses
+    # provide an iterable that yields chunks of bytes.
+    if isinstance(resp.body, bytes):
+        return [resp.body]
+
+    return resp.body

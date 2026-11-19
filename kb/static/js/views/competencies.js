@@ -1,6 +1,8 @@
 import { el, state } from '../app.js';
 import { renderTesting, renderManagerTesting, renderResponsibleTesting, request, actionForm,
-  badge, card, empty, field, input, select, notice, errorText } from './testing.js';
+  badge, card, empty, field, input, select, notice, errorText,
+  responsibleParams, responsibleHref, responsibleLocation, guardResponsibleUnload,
+  responsibleLifecycle, pendingResponsibleChildren, guardResponsibleChange } from './testing.js';
 
 async function employeeArea() {
   const mine = await request('GET', '/api/competencies/mine');
@@ -55,41 +57,147 @@ function summaryTable(rows) {
       el('td', {}, row.current_level == null ? 'Не оценено' : row.current_level), el('td', {}, row.target_level))))));
 }
 
-async function departmentArea(kind, refresh) {
+// Profile projections contain identity/name/target, not catalog codes. Join by
+// identity so import choices use current codes, without exposing other maps.
+export function activeMapCompetencies(mapped, catalog) {
+  return mapped.flatMap(item => {
+    const current = catalog.competencies.find(c => c.id === item.competency_id &&
+      (!c.category_id || catalog.categories.some(category => category.id === c.category_id)));
+    return current ? [{ ...item, code: current.code, name: current.name }] : [];
+  });
+}
+
+async function departmentArea(kind, refresh, area = 'all', isCurrent = () => true) {
   const departments = await request('GET', '/api/competencies/departments');
+  if (!isCurrent()) return empty('Загрузка отменена.');
   const manager = kind === 'manager';
   const available = departments.filter(d => manager ? d.manager_id === state.user.id : d.responsible);
   if (!available.length) return empty(manager ? 'Вы пока не назначены руководителем подразделения.' : 'Вы пока не назначены ответственным за карту компетенций подразделения.');
   const catalog = manager ? null : await request('GET', '/api/competencies/catalog');
+  if (!isCurrent()) return empty('Загрузка отменена.');
+  if (!manager && area === 'tests') {
+    // Testing endpoints use users.department_id, not an arbitrary department
+    // selector. Never union maps or duplicate editors across visible departments.
+    if (available.length !== 1) return notice('Не удалось однозначно определить подразделение для тестов. Обратитесь к администратору.', true);
+    const department = available[0];
+    const profiles = await request('GET', `/api/competencies/departments/${department.id}/profiles`);
+    if (!isCurrent()) return empty('Загрузка отменена.');
+    const testing = await renderResponsibleTesting(
+      activeMapCompetencies(profiles.find(p => p.is_active)?.competencies || [], catalog), refresh, { area, isCurrent });
+    if (!isCurrent()) { testing.disposeController?.(); return empty('Загрузка отменена.'); }
+    const section = el('section', { class: 'cm-stack' }, el('div', { class: 'section-heading' },
+      el('h2', {}, department.name), el('span', { class: 'status-badge' }, 'Ответственный за КК')), testing);
+    responsibleLifecycle(section);
+    const dispose = section.disposeController;
+    section.disposeController = () => { dispose(); testing.disposeController?.(); };
+    section.hasUnsavedChanges = () => Boolean(testing.hasUnsavedChanges?.());
+    section.hasPendingMutation = () => Boolean(testing.hasPendingMutation?.());
+    section.getChangeStamp = () => testing.getChangeStamp?.();
+    return section;
+  }
   const root = el('div', { class: 'cm-stack' });
   const editors = [];
+  let mapsDirty = false, mapVersion = 0, submittedVersion = 0;
+  const mapNotice = notice();
+  const mapRefresh = async message => {
+    if (mapVersion !== submittedVersion) {
+      mapNotice.replaceChildren('Карта сохранена, но появились новые правки. Они оставлены на экране.');
+      return;
+    }
+    mapsDirty = false;
+    return refresh(message);
+  };
+  if (!manager && area === 'maps') root.append(mapNotice);
   for (const department of available) {
     const profiles = await request('GET', `/api/competencies/departments/${department.id}/profiles`);
     const active = manager ? await request('GET', `/api/competencies/departments/${department.id}/active`) : null;
     const section = el('section', { class: 'cm-stack' }, el('div', { class: 'section-heading' },
       el('h2', {}, department.name), el('span', { class: 'status-badge' }, manager ? 'Руководитель' : 'Ответственный за КК')));
-    if (!manager) {
+    if (!manager && area === 'maps') {
+      section.addEventListener('input', () => { mapsDirty = true; mapVersion++; });
+      section.addEventListener('change', () => { mapsDirty = true; mapVersion++; });
+      section.addEventListener('submit', () => { submittedVersion = mapVersion; });
+    }
+    if (!manager && ['all', 'maps'].includes(area)) {
       const name = input();
       section.append(card('Новый проект карты', actionForm('Создать проект', [field('Название карты', name)],
-        () => request('POST', `/api/competencies/departments/${department.id}/profiles`, { name: name.value.trim() }), refresh)));
+        () => request('POST', `/api/competencies/departments/${department.id}/profiles`, { name: name.value.trim() }), area === 'maps' ? mapRefresh : refresh)));
     }
-    section.append(el('h3', {}, manager ? 'Карты и согласование' : 'Проекты карт'),
+    if (manager || ['all', 'maps'].includes(area)) section.append(el('h3', {}, manager ? 'Карты и согласование' : 'Проекты карт'),
       profiles.length ? el('div', { class: 'evaluation-grid' }, ...profiles.map(profile => profileCard(profile,
-        { responsible: !manager, manager, active, catalog, refresh }))) : empty('Карты пока не созданы.'));
+        { responsible: !manager, manager, active, catalog, refresh: area === 'maps' ? mapRefresh : refresh }))) : empty('Карты пока не созданы.'));
     if (manager) {
       const rows = await request('GET', `/api/competencies/departments/${department.id}/summary`);
       section.append(card('Сводка подразделения', summaryTable(rows)));
     }
     // A failed test API must not hide maps or the department summary.
-    try {
+    if (manager || area !== 'maps') try {
       const testing = manager ? await renderManagerTesting(department, refresh) :
-        await renderResponsibleTesting(profiles.find(p => p.is_active)?.competencies || [], refresh);
+        await renderResponsibleTesting(activeMapCompetencies(profiles.find(p => p.is_active)?.competencies || [], catalog), refresh, { area });
       if (!manager) editors.push(testing);
       section.append(testing);
     } catch (error) { section.append(notice(errorText(error), true)); }
     root.append(section);
   }
-  root.hasUnsavedChanges = () => editors.some(editor => editor.hasUnsavedChanges?.());
+  root.hasUnsavedChanges = () => mapsDirty || editors.some(editor => editor.hasUnsavedChanges?.());
+  root.hasPendingMutation = () => pendingResponsibleChildren(root);
+  root.getChangeStamp = () => `${mapVersion}:${editors.map(editor => editor.getChangeStamp?.() || '').join('|')}`;
+  return root;
+}
+
+async function responsibleArea(refresh, isCurrent = () => true) {
+  const root = el('section', { class: 'kk-workbench cm-stack', 'aria-label': 'Рабочее место ответственного' });
+  const alive = responsibleLifecycle(root);
+  const active = () => alive() && isCurrent();
+  root.isControllerActive = active;
+  const nav = el('nav', { class: 'kk-subnav', 'aria-label': 'Разделы ответственного за КК' });
+  const message = notice(), panel = el('div', { class: 'kk-area' });
+  const areas = [{ key: 'questions', label: 'Вопросы' }, { key: 'tests', label: 'Тесты' }, { key: 'maps', label: 'Карты' }];
+  let area = areas.some(a => a.key === responsibleParams().get('area')) ? responsibleParams().get('area') : 'questions';
+  let mounted = null, loading = false, generation = 0;
+  const dispose = root.disposeController;
+  root.disposeController = () => { dispose(); generation++; mounted?.disposeController?.(); };
+  root.hasUnsavedChanges = () => loading || Boolean(mounted?.hasUnsavedChanges?.());
+  root.hasPendingMutation = () => Boolean(mounted?.hasPendingMutation?.());
+  root.getChangeStamp = () => mounted?.getChangeStamp?.() ?? mounted;
+  const blocked = () => {
+    if (!root.hasPendingMutation()) return false;
+    message.replaceChildren('Дождитесь завершения текущего запроса. Переход пока недоступен.');
+    return true;
+  };
+  const load = async next => {
+    if (!active() || loading || blocked()) return;
+    message.replaceChildren();
+    loading = true;
+    const ticket = ++generation;
+    mounted?.disposeController?.();
+    mounted = null;
+    area = next;
+    responsibleLocation({ area });
+    links.forEach((link, index) => link.setAttribute('aria-current', areas[index].key === area ? 'page' : 'false'));
+    panel.replaceChildren(notice('Загрузка раздела…'));
+    panel.setAttribute('aria-busy', 'true');
+    try {
+      const nextPanel = await departmentArea('responsible', refresh, area, () => active() && ticket === generation);
+      if (!active() || ticket !== generation) { nextPanel.disposeController?.(); return; }
+      mounted = nextPanel;
+      panel.replaceChildren(nextPanel);
+    } catch (error) {
+      if (!active() || ticket !== generation) return;
+      mounted = null;
+      panel.replaceChildren(notice(errorText(error), true),
+        el('button', { type: 'button', class: 'btn secondary', onclick: () => load(area) }, 'Повторить загрузку'));
+    } finally { if (ticket === generation) { loading = false; if (active()) panel.setAttribute('aria-busy', 'false'); } }
+  };
+  const links = areas.map(item => el('a', { class: 'cm-tab', href: responsibleHref({ area: item.key }),
+    onclick: async event => {
+      event.preventDefault();
+      if (!active() || loading || item.key === area || blocked()) return;
+      return guardResponsibleChange(root, message, () => load(item.key));
+    } }, item.label));
+  nav.append(...links);
+  root.append(nav, message, panel);
+  await load(area);
   return root;
 }
 
@@ -143,10 +251,11 @@ export async function renderCompetencies() {
   const root = el('div', { class: 'competency-module' }, el('header', { class: 'cm-hero' },
     el('span', { class: 'eyebrow' }, 'Развитие команды'), el('h1', {}, 'Карта компетенций'),
     el('p', {}, 'Навыки, цели и тестирование — в одном рабочем пространстве.')));
+  const active = responsibleLifecycle(root);
   const roles = state.user.roles || [];
   const tabs = [{ key: 'employee', title: 'Мои компетенции', render: employeeArea }];
   if (roles.includes('manager')) tabs.push({ key: 'manager', title: 'Руководитель', render: refresh => departmentArea('manager', refresh) });
-  if (roles.includes('kk_responsible')) tabs.push({ key: 'responsible', title: 'Ответственный за КК', render: refresh => departmentArea('responsible', refresh) });
+  if (roles.includes('kk_responsible')) tabs.push({ key: 'responsible', title: 'Ответственный за КК', render: responsibleArea });
   if (roles.includes('admin')) tabs.push({ key: 'admin', title: 'Каталог и назначения', render: adminArea });
   const tabbar = el('div', { class: 'cm-tabs', role: 'tablist', 'aria-label': 'Рабочие области' });
   const content = el('div', { role: 'tabpanel', id: 'competency-panel' });
@@ -154,43 +263,41 @@ export async function renderCompetencies() {
   let generation = 0;
   let current = tabs.find(t => t.key === new URLSearchParams(location.hash.split('?')[1] || '').get('tab')) || tabs[0];
   let mounted = null;
-  const confirmDiscard = action => {
-    if (!mounted?.hasUnsavedChanges?.()) return false;
-    discardNotice.className = 'cm-notice is-error';
-    discardNotice.replaceChildren('Есть несохранённые изменения тестов. Сохраните их или подтвердите сброс перед переходом.',
-      el('button', { type: 'button', class: 'btn secondary', onclick: () => {
-        discardNotice.replaceChildren('Переход отменён. Изменения сохранены в редакторе.');
-      } }, 'Остаться'),
-      el('button', { type: 'button', class: 'btn secondary', onclick: async () => {
-        discardNotice.replaceChildren();
-        await action();
-      } }, 'Сбросить правки и продолжить'));
-    return true;
-  };
+  root.getChangeStamp = () => mounted?.getChangeStamp?.() ?? mounted;
   const load = async (message = '', discard = false) => {
-    if (!discard && confirmDiscard(() => load(message, true))) return false;
+    if (!active()) return false;
+    if (mounted?.hasPendingMutation?.()) {
+      discardNotice.replaceChildren('Дождитесь завершения текущего запроса. Переход пока недоступен.');
+      return false;
+    }
+    if (!discard) return guardResponsibleChange(root, discardNotice, () => load(message, true));
     discardNotice.replaceChildren();
     const ticket = ++generation;
+    mounted?.disposeController?.();
+    mounted = null;
     content.replaceChildren(notice('Загрузка…'));
     try {
-      const area = await current.render(load);
-      if (ticket === generation) { mounted = area; content.replaceChildren(notice(message), area); }
+      const area = await current.render(load, () => active() && ticket === generation);
+      if (active() && ticket === generation) { mounted = area; content.replaceChildren(notice(message), area); }
+      else area.disposeController?.();
     } catch (error) {
-      if (ticket === generation) content.replaceChildren(notice(errorText(error), true),
+      if (active() && ticket === generation) content.replaceChildren(notice(errorText(error), true),
         el('button', { class: 'btn secondary', onclick: () => load() }, 'Повторить загрузку'));
     }
   };
   const buttons = tabs.map(tab => el('button', { class: 'cm-tab', type: 'button', role: 'tab',
-    id: `competency-tab-${tab.key}`, 'aria-controls': 'competency-panel', onclick: async () => {
-       if (tab === current) return;
-       const switchTab = async () => {
+     id: `competency-tab-${tab.key}`, 'aria-controls': 'competency-panel', onclick: async () => {
+        if (!active() || tab === current) return;
+        const switchTab = async () => {
+          if (!active() || root.hasPendingMutation()) return false;
          current = tab;
-         history.replaceState(null, '', `#/competencies?tab=${tab.key}`);
+         const params = new URLSearchParams(location.hash.split('?')[1] || '');
+         params.set('tab', tab.key);
+         history.replaceState(null, '', `#/competencies?${params}`);
          updateTabs();
          await load('', true);
        };
-       if (confirmDiscard(switchTab)) return;
-       await switchTab();
+        return guardResponsibleChange(root, discardNotice, switchTab);
     } }, tab.title));
   function updateTabs() {
     buttons.forEach((button, index) => button.setAttribute('aria-selected', String(tabs[index] === current)));
@@ -199,6 +306,9 @@ export async function renderCompetencies() {
   updateTabs();
   tabbar.append(...buttons);
   root.append(tabbar, discardNotice, content);
+  root.hasUnsavedChanges = () => Boolean(mounted?.hasUnsavedChanges?.());
+  root.hasPendingMutation = () => Boolean(mounted?.hasPendingMutation?.());
+  guardResponsibleUnload(root);
   await load();
   return root;
 }

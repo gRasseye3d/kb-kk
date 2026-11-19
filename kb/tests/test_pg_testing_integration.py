@@ -30,10 +30,9 @@ except ImportError:
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA = ROOT.parent / 'docs' / 'schema_conflunce_v4.sql'
-MIGRATIONS = [ROOT / 'sql' / f'{n}_{name}.sql' for n, name in (
-    ('03', 'sessions_v4'), ('04', 'testing'), ('05', 'testing_review'),
-    ('06', 'login_rate_limits'), ('07', 'question_imports'))]
+MANIFEST = json.loads((ROOT / 'sql/fresh_install.json').read_text())
+SCHEMA = ROOT / 'sql' / MANIFEST['base']
+MIGRATIONS = [ROOT / 'sql' / name for name in MANIFEST['migrations']]
 
 
 def schema_sql(file):
@@ -66,6 +65,21 @@ def guarded_dsn():
     return dsn
 
 
+def verify_scratch_cursor(cur):
+    """Require the operator's per-run marker, not just a plausible DB name."""
+    token = os.environ.get('KB_IT_DATABASE_TOKEN', '')
+    if not re.fullmatch(r'[a-f0-9]{48}', token):
+        raise RuntimeError('Explicit per-run KB_IT_DATABASE_TOKEN required')
+    cur.execute("""SELECT current_database(),shobj_description(oid,'pg_database')
+                   FROM pg_database WHERE datname=current_database()""")
+    name, marker = cur.fetchone()
+    if (not re.fullmatch(r'kb_it_[A-Za-z0-9_]+', name)
+            or name in (os.environ.get('KB_APP_DATABASE_NAME'),
+                        os.environ.get('KB_ACCEPTANCE_DATABASE_NAME'))
+            or marker != 'kb_kk_disposable_test:' + token):
+        raise RuntimeError('Database is not the explicitly marked disposable test database')
+
+
 class _SharedConnection:
     """App transactions share the fixture; errors revert only the current request."""
     def __init__(self, conn):
@@ -86,11 +100,43 @@ class _SharedConnection:
 
 
 class IntegrationSafetyTests(unittest.TestCase):
+    def test_database_marker_is_required_and_live_names_are_rejected(self):
+        from unittest.mock import MagicMock
+        token = 'a' * 48
+        cur = MagicMock()
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                verify_scratch_cursor(cur)
+            cur.execute.assert_not_called()
+        for name, marker, app_name, allowed in (
+                ('kb_it_disposable', 'kb_kk_disposable_test:' + token, 'kb_prod', True),
+                ('kb_it_disposable', None, 'kb_prod', False),
+                ('kb_it_disposable', 'kb_kk_disposable_test:' + token, 'kb_it_disposable', False),
+                ('kb_newkb_kk_acceptance', 'kb_kk_disposable_test:' + token, 'kb_prod', False)):
+            with self.subTest(name=name, marker=bool(marker), app_name=app_name), \
+                    patch.dict(os.environ, {'KB_IT_DATABASE_TOKEN': token, 'KB_APP_DATABASE_NAME': app_name}):
+                cur.fetchone.return_value = (name, marker)
+                if allowed:
+                    verify_scratch_cursor(cur)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        verify_scratch_cursor(cur)
+
     def test_scripts_have_one_outer_transaction(self):
         for file in [SCHEMA, *MIGRATIONS]:
             with self.subTest(file=file):
                 sql = schema_sql(file)
                 self.assertNotRegex(sql, r'(?m)^[ \t]*(?:BEGIN|COMMIT);[ \t]*$')
+
+    def test_article_competency_migration_and_fresh_snapshot_are_nullable_restrict(self):
+        migration = schema_sql(ROOT / 'sql/11_article_competency.sql')
+        self.assertRegex(migration, r'ADD COLUMN competency_id UUID\s+REFERENCES competencies\(id\) ON DELETE RESTRICT;')
+        self.assertNotRegex(migration, r'(?i)\b(?:UPDATE|NOT NULL|SET DEFAULT)\b')
+        snapshot = (ROOT / 'sql/schema_production.sql').read_text(encoding='utf-8')
+        table = snapshot.split('CREATE TABLE public.page_revisions (', 1)[1].split(');', 1)[0]
+        self.assertRegex(table, r'(?m)^    competency_id uuid,$')
+        self.assertIn('ADD CONSTRAINT page_revisions_competency_id_fkey FOREIGN KEY (competency_id) '
+                      'REFERENCES public.competencies(id) ON DELETE RESTRICT;', snapshot)
 
     def test_dsn_requires_explicit_disposable_local_database(self):
         # Exercise the guard without connecting to PostgreSQL (or requiring a driver).
@@ -129,6 +175,7 @@ class PublishedTestApiIntegration(unittest.TestCase):
         conn = psycopg2.connect(dsn)
         try:
             with conn.cursor() as cur:
+                verify_scratch_cursor(cur)
                 cur.execute('SHOW server_version_num')
                 if int(cur.fetchone()[0]) < 150000:
                     raise RuntimeError('PostgreSQL 15+ required')
@@ -216,7 +263,10 @@ class PublishedTestApiIntegration(unittest.TestCase):
             uid = self.row('''INSERT INTO users(department_id,email,username,display_name)
                 VALUES(%s,%s,%s,%s) RETURNING id''',
                 (self.dept, role + suffix + '@example.invalid', role + suffix, role))[0]
-            rid = self.row('INSERT INTO roles(code,name) VALUES(%s,%s) RETURNING id',
+            # Committed concurrency fixtures share the global role catalog,
+            # while every seed still creates independent users and departments.
+            rid = self.row('''INSERT INTO roles(code,name) VALUES(%s,%s)
+                ON CONFLICT(code) DO UPDATE SET code=EXCLUDED.code RETURNING id''',
                            (role, role))[0]
             self.row('INSERT INTO user_roles(user_id,role_id) VALUES(%s,%s) RETURNING user_id', (uid,rid))
             token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
@@ -804,8 +854,10 @@ class PublishedTestApiIntegration(unittest.TestCase):
         self.row("INSERT INTO space_members(space_id,user_id,role) VALUES(%s,%s,'editor') RETURNING user_id",
                  (space['id'],self.users['employee'][0]))
         page, _ = self.call('employee','POST','/api/pages',space_id=space['id'],
-                            title='Первая версия',content='<p>Original</p>',labels=['stage1','json'])
+                            title='Первая версия',content='<p>Original</p>',labels=['stage1','json'],
+                            competency_id=str(self.comps[0]))
         pid = page['id']
+        snapshot = self.call('employee','GET',f'/api/pages/{pid}')[0]['competency']
         original = self.row('SELECT id FROM page_revisions WHERE page_id=%s AND version=1',(pid,))[0]
         self.call('employee','PUT',f'/api/pages/{pid}',title='Second version',
                   content='<p>Updated</p>',labels=[])
@@ -832,9 +884,9 @@ class PublishedTestApiIntegration(unittest.TestCase):
         self.assertEqual(self.row('SELECT current_version,status,title,updated_by FROM pages WHERE id=%s',(pid,)),
                          (3,'draft','Первая версия',self.users['admin'][0]))
         self.assertEqual(self.row('SELECT title,content,editor_id FROM page_revisions WHERE page_id=%s AND version=3',(pid,)),
-                         ('Первая версия',{'html':'<p>Original</p>'},self.users['admin'][0]))
+                          ('Первая версия',{'html':'<p>Original</p>', 'competency':snapshot},self.users['admin'][0]))
         self.assertEqual(self.row('SELECT title,content FROM page_revisions WHERE page_id=%s AND version=2',(pid,)),
-                         ('Second version',{'html':'<p>Updated</p>'}))
+                          ('Second version',{'html':'<p>Updated</p>', 'competency':snapshot}))
         versions, _ = self.call('admin','GET',f'/api/pages/{pid}/history')
         self.assertEqual([v['version'] for v in versions],[3,2,1])
         current, _ = self.call('employee','GET',f'/api/pages/{pid}')
@@ -856,6 +908,95 @@ class PublishedTestApiIntegration(unittest.TestCase):
         self.call('admin','POST',f"/api/moderation/decide/{new['request_id']}",status='409 Conflict',action='approve')
         self.assertEqual(self.call('admin','GET','/api/moderation/queue')[0],[])
         self.assertEqual(self.row('SELECT count(*) FROM page_revisions WHERE page_id=%s',(pid,))[0],3)
+
+    def test_article_competency_nullable_draft_validation_and_new_submit_guard(self):
+        self.seed()
+        space, _ = self.call('admin', 'POST', '/api/admin/spaces',
+                             name='Competency articles', space_key='COMP_' + secrets.token_hex(6))
+        page, _ = self.call('admin', 'POST', '/api/pages', space_id=space['id'], title='Nullable draft')
+        pid = page['id']
+        draft, _ = self.call('admin', 'GET', f'/api/pages/{pid}')
+        self.assertIsNone(draft['competency_id'])
+        self.assertIsNone(draft['competency'])
+        rejected, _ = self.call('admin', 'POST', f'/api/moderation/submit/{pid}', status='409 Conflict')
+        self.assertEqual(rejected, {'error': 'Выберите компетенцию статьи', 'code': 'article_competency_required'})
+        self.assertEqual(self.row('SELECT count(*) FROM page_approvals WHERE page_id=%s', (pid,))[0], 0)
+        for cid in ('bad', '', True, str(self.users['employee'][0])):
+            self.call('admin', 'POST', '/api/pages', status='400 Bad Request',
+                      space_id=space['id'], title='Invalid', competency_id=cid)
+        self.row('UPDATE competencies SET is_active=FALSE WHERE id=%s RETURNING id', (self.comps[0],))
+        self.call('admin', 'POST', '/api/pages', status='400 Bad Request',
+                  space_id=space['id'], title='Inactive', competency_id=str(self.comps[0]))
+        self.row('UPDATE competencies SET is_active=TRUE WHERE id=%s RETURNING id', (self.comps[0],))
+        category = self.row('UPDATE competency_categories SET is_active=FALSE WHERE id=(SELECT category_id FROM competencies WHERE id=%s) RETURNING id',
+                            (self.comps[0],))[0]
+        self.call('admin', 'PUT', f'/api/pages/{pid}', status='400 Bad Request', competency_id=str(self.comps[0]))
+        self.row('UPDATE competency_categories SET is_active=TRUE WHERE id=%s RETURNING id', (category,))
+        # Global catalog choice is not restricted to the author's department profile.
+        self.row('DELETE FROM profile_competencies WHERE competency_id=%s RETURNING competency_id', (self.comps[0],))
+        self.call('admin', 'PUT', f'/api/pages/{pid}', competency_id=str(self.comps[0]), content='Chosen',
+                  competency={'id': str(self.comps[0]), 'code': 'FORGED', 'name': 'Forged'})
+        selected, _ = self.call('admin', 'GET', f'/api/pages/{pid}')
+        code, name = self.row('SELECT code,name FROM competencies WHERE id=%s', (self.comps[0],))
+        self.assertEqual(selected['competency'], {'id': str(self.comps[0]), 'code': code, 'name': name})
+        # Missing snapshot in an old/manual fixture is never invented from today's catalog.
+        self.row("UPDATE page_revisions SET content=content-'competency' WHERE page_id=%s AND version=2 RETURNING id", (pid,))
+        self.assertIsNone(self.call('admin', 'GET', f'/api/pages/{pid}')[0]['competency'])
+        self.call('admin', 'POST', f'/api/moderation/submit/{pid}', status='409 Conflict')
+        self.assertEqual(self.row('SELECT count(*) FROM page_approvals WHERE page_id=%s', (pid,))[0], 0)
+        self.assertEqual(self.row('SELECT current_version,status FROM pages WHERE id=%s', (pid,)), (2, 'draft'))
+        self.assertEqual(self.row("SELECT is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name='page_revisions' AND column_name='competency_id'")[0], 'YES')
+        self.assertEqual(self.row("SELECT confdeltype FROM pg_constraint WHERE conname='page_revisions_competency_id_fkey'")[0], 'r')
+
+    def test_article_revision_snapshot_change_clear_and_inactive_restore(self):
+        self.seed()
+        space, _ = self.call('admin', 'POST', '/api/admin/spaces',
+                             name='Snapshots', space_key='SNAP_' + secrets.token_hex(6))
+        cid, other = map(str, self.comps)
+        page, _ = self.call('admin', 'POST', '/api/pages', space_id=space['id'], title='Original',
+                            content='<p>Original</p>', competency_id=cid)
+        pid = page['id']
+        original = self.row('SELECT id,competency_id,content FROM page_revisions WHERE page_id=%s AND version=1', (pid,))
+        snapshot = original[2]['competency']
+        self.row("UPDATE competencies SET name='Renamed',code=code || '_new' WHERE id=%s RETURNING id", (cid,))
+        self.call('admin', 'PUT', f'/api/pages/{pid}', content='Omitted')
+        self.call('admin', 'PUT', f'/api/pages/{pid}', content='Same ID', competency_id=cid)
+        for version in (2, 3):
+            self.assertEqual(self.row('SELECT competency_id,content->%s FROM page_revisions WHERE page_id=%s AND version=%s',
+                                      ('competency', pid, version)), (self.comps[0], snapshot))
+        self.call('admin', 'PUT', f'/api/pages/{pid}', content='New choice', competency_id=other)
+        self.call('admin', 'PUT', f'/api/pages/{pid}', content='Cleared', competency_id=None)
+        current, _ = self.call('admin', 'GET', f'/api/pages/{pid}')
+        self.assertIsNone(current['competency_id'])
+        self.assertIsNone(current['competency'])
+        versions, _ = self.call('admin', 'GET', f'/api/pages/{pid}/history')
+        self.assertEqual([v['competency_id'] for v in versions], [None, other, cid, cid, cid])
+        self.assertEqual(versions[-1]['competency'], snapshot)
+        self.assertEqual(self.row('SELECT id,competency_id,content FROM page_revisions WHERE page_id=%s AND version=1', (pid,)), original)
+        self.row('UPDATE competencies SET is_active=FALSE WHERE id=%s RETURNING id', (cid,))
+        self.call('admin', 'POST', f'/api/pages/{pid}/restore/{original[0]}')
+        self.assertEqual(self.row('SELECT competency_id,content FROM page_revisions WHERE page_id=%s AND version=6', (pid,)),
+                         (self.comps[0], original[2]))
+        self.assertEqual(self.row('SELECT status FROM pages WHERE id=%s', (pid,))[0], 'draft')
+        self.call('admin', 'POST', f'/api/moderation/submit/{pid}', status='409 Conflict')
+        self.assertEqual(self.row('SELECT count(*) FROM page_approvals WHERE page_id=%s', (pid,))[0], 0)
+
+    def test_legacy_pending_repeat_and_approval_do_not_require_competency(self):
+        self.seed()
+        space, _ = self.call('admin', 'POST', '/api/admin/spaces',
+                             name='Legacy', space_key='LEG_' + secrets.token_hex(6))
+        page, _ = self.call('admin', 'POST', '/api/pages', space_id=space['id'], title='Legacy article')
+        pid = page['id']
+        revision = self.row('SELECT id,content FROM page_revisions WHERE page_id=%s AND version=1', (pid,))
+        rid = self.row('INSERT INTO page_approvals(page_id,revision_id,submitted_by) VALUES(%s,%s,%s) RETURNING id',
+                       (pid, revision[0], self.users['admin'][0]))[0]
+        self.row("UPDATE pages SET status='pending_review' WHERE id=%s RETURNING id", (pid,))
+        repeated, _ = self.call('admin', 'POST', f'/api/moderation/submit/{pid}')
+        self.assertEqual(repeated, {'request_id': str(rid)})
+        self.call('admin', 'POST', f'/api/moderation/decide/{rid}', action='approve')
+        self.assertEqual(self.row('SELECT current_version,status FROM pages WHERE id=%s', (pid,)), (1, 'published'))
+        self.assertEqual(self.row('SELECT id,content FROM page_revisions WHERE page_id=%s AND version=1', (pid,)), revision)
+        self.assertEqual(self.row('SELECT count(*) FROM page_approvals WHERE page_id=%s', (pid,))[0], 1)
 
 
 if __name__ == '__main__':

@@ -28,15 +28,20 @@ const fire = async (node, event = 'click') => {
   for (const fn of node.events[event] || []) await fn();
 };
 
-async function harness({ spaces = [], tree = [], existing = null, error = null } = {}) {
-  const calls = [], alerts = [], routes = [];
+async function harness({ spaces = [], tree = [], existing = null, error = null, respond = null,
+  content = '<p>Не потерять</p>',
+  catalog = { categories: [], competencies: [{ id: 'comp', code: 'K1', name: 'Аналитика' }] } } = {}) {
+  const calls = [], alerts = [], routes = [], editorPages = [];
   const main = el('div'), modal = el('div');
   const context = vm.createContext({ alert: text => alerts.push(text), history: { back() {} },
     document: { getElementById: () => modal } });
   const state = { cache: {} };
   const modules = {
     '../app.js': { state, $, el, api, navigate: hash => routes.push(hash), loadTree: async () => {} },
-    '../editor.js': { createEditor: () => ({ toolbar: el('div'), root: el('div'), getHTML: () => '<p>Не потерять</p>' }) },
+    '../editor.js': { createEditor: (_html, pageId) => {
+      editorPages.push(pageId);
+      return { toolbar: el('div'), root: el('div'), getHTML: () => content };
+    } },
     '../labels.js': { renderLabelsField: () => ({ node: el('div'), getLabels: () => [] }) }
   };
   function $(selector) { assert.equal(selector, '#main'); return main; }
@@ -44,7 +49,9 @@ async function harness({ spaces = [], tree = [], existing = null, error = null }
     calls.push({ method, url, body });
     if (method === 'GET' && url === '/api/admin/spaces') return spaces;
     if (method === 'GET' && url === '/api/tree') return tree;
-    if (error) throw new Error(error);
+    if (method === 'GET' && url === '/api/competencies/catalog') return typeof catalog === 'function' ? catalog() : catalog;
+    if (respond) return respond(method, url, body);
+    if (error) throw typeof error === 'string' ? new Error(error) : error;
     return { id: 'created' };
   }
   const cache = new Map();
@@ -65,7 +72,8 @@ async function harness({ spaces = [], tree = [], existing = null, error = null }
   const root = await mod.namespace.renderEditor(existing);
   await fire(button(root, '⚙️ Настройки'));
   const [space, parent] = all(modal, 'select');
-  return { root, space, parent, calls, alerts, routes };
+  return { root, space, parent, calls, alerts, routes, editorPages,
+    competency: all(root, 'select').find(n => n.attrs.id === 'article-competency') };
 }
 
 test('new editor offers only explicitly writable spaces, preserves create then moderation', async () => {
@@ -78,11 +86,13 @@ test('new editor offers only explicitly writable spaces, preserves create then m
   assert.equal(h.space.value, 'edit');
   assert.equal(h.space.disabled, false);
   assert.equal(button(h.root, 'Сохранить').disabled, false);
+  h.competency.value = 'comp';
   await fire(button(h.root, '📤 На модерацию'));
   const writes = h.calls.filter(c => c.method === 'POST');
   assert.deepEqual(writes.map(c => c.url), ['/api/pages', '/api/moderation/submit/created']);
   assert.equal(writes[0].body.space_id, 'edit');
   assert.equal(writes[0].body.parent_id, null);
+  assert.equal(writes[0].body.competency_id, 'comp');
   assert.deepEqual(h.routes, ['#/page/created']);
 });
 
@@ -137,6 +147,7 @@ test('existing article keeps its space fixed, excludes itself from parents and e
 test('revoked write permission is explained in Russian, leaves content open and never submits', async () => {
   for (const error of ['Space access denied', 'Page access denied']) {
     const h = await harness({ spaces: [{ id: 'a', name: 'A', can_create: true }], error });
+    h.competency.value = 'comp';
     await fire(button(h.root, '📤 На модерацию'));
     assert.match(h.alerts[0], /Нет прав на сохранение.*Скопируйте введённый текст/);
     assert.doesNotMatch(h.alerts[0], /access denied/);
@@ -144,4 +155,128 @@ test('revoked write permission is explained in Russian, leaves content open and 
     assert.equal(h.calls.some(c => c.url.startsWith('/api/moderation/')), false);
     assert.deepEqual(h.routes, []);
   }
+});
+
+test('draft competency is optional, but moderation validates before creating or updating any article', async () => {
+  const spaces = [{ id: 'a', name: 'A', can_create: true }];
+  for (const existing of [null, { id: 'page', space_id: 'a', can_edit: true }]) {
+    const h = await harness({ spaces, existing });
+    assert.match(h.root.textContent, /Основная компетенция.*Не выбрана \(только черновик\)/);
+    await fire(button(h.root, '📤 На модерацию'));
+    assert.equal(h.calls.filter(c => c.method !== 'GET').length, 0);
+    assert.match(h.alerts[0], /выберите активную основную компетенцию/);
+    await fire(button(h.root, 'Сохранить'));
+    assert.equal(h.calls.find(c => c.method !== 'GET').body.competency_id, null);
+  }
+});
+
+test('inactive historical selection is readable, preserved on save and reload, but cannot go to moderation', async () => {
+  const h = await harness({ spaces: [{ id: 'a', name: 'A' }], existing: { id: 'page', space_id: 'a', can_edit: true,
+    competency_id: 'old-id', competency: { id: 'old-id', code: 'OLD', name: 'Историческая компетенция' } } });
+  assert.equal(h.competency.value, 'old-id');
+  assert.match(h.competency.textContent, /Историческая компетенция \(неактивна\)/);
+  assert.doesNotMatch(h.competency.textContent, /old-id/);
+  assert.equal(h.competency.children.at(-1).disabled, true);
+  await fire(button(h.root, 'Обновить каталог компетенций'));
+  assert.equal(h.competency.value, 'old-id');
+  await fire(button(h.root, '📤 На модерацию'));
+  assert.equal(h.calls.filter(c => c.method !== 'GET').length, 0);
+  await fire(button(h.root, 'Сохранить'));
+  assert.equal(h.calls.find(c => c.method === 'PUT').body.competency_id, 'old-id');
+});
+
+test('catalog reload does not silently erase a newly unavailable selection or permit invalid draft save', async () => {
+  let active = true;
+  const h = await harness({ spaces: [{ id: 'a', name: 'A', can_create: true }],
+    catalog: () => ({ categories: [], competencies: active ? [{ id: 'comp', code: 'K1', name: 'Аналитика' }] : [] }) });
+  h.competency.value = 'comp'; active = false;
+  await fire(button(h.root, 'Обновить каталог компетенций'));
+  assert.equal(h.competency.value, 'comp');
+  assert.match(h.competency.textContent, /Аналитика \(неактивна\)/);
+  await fire(button(h.root, 'Сохранить'));
+  assert.equal(h.calls.filter(c => c.method !== 'GET').length, 0);
+  h.competency.value = ''; await fire(button(h.root, 'Сохранить'));
+  assert.equal(h.calls.find(c => c.method === 'POST').body.competency_id, null);
+});
+
+test('authoritative moderation competency conflict is localized without dropping the editor content', async () => {
+  const h = await harness({ spaces: [{ id: 'a', name: 'A', can_create: true }],
+    error: Object.assign(new Error('Article competency required'), { code: 'article_competency_required', status: 409 }) });
+  h.competency.value = 'comp';
+  await fire(button(h.root, '📤 На модерацию'));
+  assert.match(h.alerts[0], /Для модерации выберите активную основную компетенцию/);
+  assert.doesNotMatch(h.alerts[0], /Черновик сохранён/);
+  assert.deepEqual(h.routes, []);
+});
+
+test('created draft survives moderation 409: changed competency updates the same article and bound video before retry', async () => {
+  let attempts = 0;
+  const content = '<p>Не потерять</p><video controls src="/api/videos/11111111-1111-4111-8111-111111111111"></video>';
+  const h = await harness({ spaces: [{ id: 'a', name: 'A', can_create: true }, { id: 'b', name: 'B', can_create: true }],
+    content, catalog: { categories: [], competencies: [
+      { id: 'comp', code: 'K1', name: 'Аналитика' }, { id: 'new-comp', code: 'K2', name: 'Новая компетенция' }
+    ] }, respond: (method, url) => {
+      if (url.startsWith('/api/moderation/submit/')) {
+        if (++attempts === 1) throw Object.assign(new Error('Article competency required'), { status: 409, code: 'article_competency_required' });
+        return { ok: true };
+      }
+      assert.ok((method === 'POST' && url === '/api/pages') || (method === 'PUT' && url === '/api/pages/created'));
+      return { id: 'created' };
+    } });
+  h.competency.value = 'comp';
+  await fire(button(h.root, '📤 На модерацию'));
+  assert.match(h.alerts[0], /Черновик сохранён, но не отправлен на модерацию: Для модерации выберите активную/);
+  assert.deepEqual(h.routes, []);
+  assert.equal(h.space.disabled, true);
+  assert.equal(button(h.root, 'Сохранить').disabled, false);
+  assert.equal(button(h.root, '📤 На модерацию').disabled, false);
+  h.competency.value = 'new-comp';
+  // A created article cannot accidentally move spaces on retry, even programmatically.
+  h.space.value = 'b';
+  await fire(button(h.root, '📤 На модерацию'));
+  const writes = h.calls.filter(c => c.method !== 'GET');
+  assert.deepEqual(writes.map(c => [c.method, c.url]), [
+    ['POST', '/api/pages'], ['POST', '/api/moderation/submit/created'],
+    ['PUT', '/api/pages/created'], ['POST', '/api/moderation/submit/created']
+  ]);
+  assert.equal(writes[2].body.competency_id, 'new-comp');
+  assert.equal(writes[2].body.space_id, 'a');
+  assert.equal(writes[0].body.content, content);
+  assert.equal(writes[2].body.content, content);
+  assert.deepEqual(h.editorPages, [null], 'keep the mounted video editor; no identity setter exists in the current helper');
+  assert.equal(h.alerts[1], 'Статья отправлена на модерацию!');
+  assert.deepEqual(h.routes, ['#/page/created']);
+});
+
+test('Save after successful creation and failed moderation PUTs the existing draft without submitting again', async () => {
+  const h = await harness({ spaces: [{ id: 'a', name: 'A', can_create: true }], respond: (_method, url) => {
+    if (url.startsWith('/api/moderation/submit/')) throw Object.assign(new Error('stale'), { status: 409 });
+    return { id: 'created' };
+  } });
+  h.competency.value = 'comp';
+  await fire(button(h.root, '📤 На модерацию'));
+  assert.match(h.alerts[0], /Черновик сохранён, но не отправлен на модерацию/);
+  assert.deepEqual(h.routes, []);
+  h.competency.value = '';
+  await fire(button(h.root, 'Сохранить'));
+  const writes = h.calls.filter(c => c.method !== 'GET');
+  assert.deepEqual(writes.map(c => [c.method, c.url]), [
+    ['POST', '/api/pages'], ['POST', '/api/moderation/submit/created'], ['PUT', '/api/pages/created']
+  ]);
+  assert.equal(writes[2].body.competency_id, null);
+  assert.deepEqual(h.routes, ['#/page/created']);
+});
+
+test('save actions share a busy guard while the new article POST is pending', async () => {
+  let finish;
+  const gate = new Promise(resolve => { finish = resolve; });
+  const h = await harness({ spaces: [{ id: 'a', name: 'A', can_create: true }], respond: () => gate });
+  h.competency.value = 'comp';
+  const saving = fire(button(h.root, 'Сохранить'));
+  await fire(button(h.root, 'Сохранить'));
+  await fire(button(h.root, '📤 На модерацию'));
+  assert.equal(h.calls.filter(c => c.method !== 'GET').length, 1);
+  finish({ id: 'created' });
+  await saving;
+  assert.deepEqual(h.routes, ['#/page/created']);
 });

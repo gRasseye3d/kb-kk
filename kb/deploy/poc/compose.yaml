@@ -16,11 +16,12 @@ services:
     restart: unless-stopped
   app:
     build:
-      context: ../../..
-      dockerfile: kb/deploy/poc/Dockerfile
+      context: ../..
+      dockerfile: deploy/poc/Dockerfile
     environment:
       DATABASE_URL: postgresql://kb_poc:${DB_PASSWORD:?required}@db/kb_poc
       KB_SESSION_COOKIE_NAME: kb_kk_poc_sid
+      KB_LLM_BASE_URL: ${KB_LLM_BASE_URL:-}
     depends_on:
       db:
         condition: service_healthy
@@ -31,7 +32,7 @@ services:
       - "127.0.0.1:18575:443"
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      - ../../../tls:/etc/nginx/tls:ro
+      - ../../tls:/etc/nginx/tls:ro
     depends_on:
       - app
     restart: unless-stopped

@@ -1,3 +1,8 @@
+import {
+  initializeVideoPlayers,
+  destroyVideoPlayers
+} from './video_player.js';
+
 export const state = {
   user: null,
   csrf: null,
@@ -85,7 +90,7 @@ export function renderProfile() {
         el('div', { style: 'font-weight:600; font-size:14px; color:#111827;' }, state.user.full_name),
         el('div', { style: 'font-size:12px; color:#6b7280;' }, `@${state.user.login}`)
       ),
-      el('div', { style: 'padding:8px 16px; font-size:14px; cursor:pointer;', onclick: () => { navigate('#/profile'); dropdown.style.display = 'none'; } }, '👤 Личный кабинет'),
+      el('div', { style: 'padding:10px 16px; font-size:14px; cursor:pointer; color:#1f2937; font-weight:500; border-radius:6px;', onclick: () => { navigate('#/profile'); dropdown.style.display = 'none'; } }, '👤 Личный кабинет'),
       el('div', { style: 'padding:8px 16px; font-size:14px; cursor:pointer; color:#dc2626;', onclick: logout }, '🚪 Выйти')
     );
     profileBtn.addEventListener('click', (e) => { e.stopPropagation(); dropdown.style.display = dropdown.style.display === 'none' ? 'block' : 'none'; });
@@ -225,7 +230,12 @@ export async function render() {
   try {
     const main = $('#main');
     // Async views may finish after navigation/logout. Never attach their stale DOM.
-    const commit = view => { if (isCurrent()) main.append(view); };
+    const commit = view => {
+      if (!isCurrent()) return;
+      main.append(view);
+      initializeVideoPlayers(view);
+    };
+    destroyVideoPlayers();
     main.innerHTML = '';
     main.style.padding = '32px 40px';
     
